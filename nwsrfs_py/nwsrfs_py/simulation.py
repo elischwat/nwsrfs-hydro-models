@@ -388,6 +388,20 @@ class NwsrfsRun(_NwrfcAcPrep,
         #Create instances of all relevant NWSRFS models
         self.nwsrfs_run()
 
+    def _prep_assim(self, data):
+        '''
+        Format a data assimilation array for the Fortran sacsnow routine.
+        Returns a (n_timesteps, n_zones) float array where missing values
+        (NaN, or no data at all) are -999, which means "no update this step".
+        '''
+        shape = self.forcings['map'].shape
+        if data is None:
+            return np.full(shape, -999.0)
+        data = np.asarray(data, dtype=float)
+        if data.shape != shape:
+            raise ValueError(f'Assimilation data has shape {data.shape}, expected {shape} (timesteps, zones)')
+        return np.nan_to_num(data, nan=-999.0)
+
     def _interrogate_fa_arg(self,forcing_adj):
         '''
         Add appropriate attributes regarding climatological forcing adjustments as specified by the forcing_adj argument and if 
@@ -646,8 +660,8 @@ class NwsrfsRun(_NwrfcAcPrep,
                                 forcings_mat = self.forcings['mat'].to_numpy(),
                                 forcings_ptps = self.forcings['ptps'].to_numpy(),
                                 forcings_etd = self.forcings['etd'].to_numpy(),
-                                swe_assim=self.swe_assim_data,
-                                ae_assim=self.ae_assim_data,
+                                swe_assim=self._prep_assim(self.swe_assim_data),
+                                ae_assim=self._prep_assim(self.ae_assim_data),
                                 )
 
         #Initiate sacsnow wrapper class

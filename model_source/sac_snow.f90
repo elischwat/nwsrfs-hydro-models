@@ -411,6 +411,9 @@ subroutine sacsnow(n_hrus, dt, sim_length, year, month, day, hour, &
     bfs_sp = real(0)
     bfp_sp = real(0)
     
+    ! DA: number of lagged-excess-water carryover slots (needed by snow17_update)
+    nexlag = 5/int(dt/sec_hour) + 2
+
     ! =============== START SIMULATION TIME LOOP =====================================
     do i = 1,sim_length,1
 
@@ -421,9 +424,6 @@ subroutine sacsnow(n_hrus, dt, sim_length, year, month, day, hour, &
       ! apply adjustments (zone-wise) for the current timestep
       map_step = map(i,nh) * pxadj(nh)
       etd_step = etd(i,nh) * peadj(nh) 
-
-      ! Do the data assimilation of snow information here
-      cs(1) = swe_assim(i,nh)
 
       call exsnow19(int(dt/sec_hour,4),int(day(i),4),int(month(i),4),int(year(i),4),&
           !SNOW17 INPUT AND OUTPUT VARIABLES
@@ -436,8 +436,12 @@ subroutine sacsnow(n_hrus, dt, sim_length, year, month, day, hour, &
           real(tipm(nh)), real(mbase(nh)), real(pxtemp(nh)), real(plwhc(nh)), real(daygm(nh)),&
           real(elev(nh)), real(pa), real(adc_x), &
           !SNOW17 CARRYOVER VARIABLES
-          cs, taprev_sp) 
+          cs, taprev_sp)
 
+      ! DA: snap SNOW-17 states to observed SWE / areal extent at the end of
+      ! the step (negative or NaN obs = no update this step)
+      call snow17_update(cs, nexlag, real(swe_assim(i,nh)), real(ae_assim(i,nh)), &
+          real(adc_x), real(si(nh)), aesc_sp)
 
       ! taprev does not get updated in place like cs does
       taprev_sp = real(mat(i,nh))
@@ -521,3 +525,98 @@ subroutine sacsnow(n_hrus, dt, sim_length, year, month, day, hour, &
   end do   ! ========== end of simulation areas loop   ====================
 
 end subroutine
+
+
+subroutine snow17_update(cs, nexlag, owe, osc, adc, si, aesc)
+! !     Subroutine Description
+! !     -----------------------------------
+! !     DA: snap SNOW-17 carryover states to an observed SWE and/or areal
+! !     extent of snow cover. Called right after exsnow19, so the states
+! !     reported for the step equal the observations. owe/osc < 0 (or NaN)
+! !     means "no observation this step" and leaves that part untouched.
+! !
+! !     cs:     SNOW-17 carryover array (see exsnow19.f, ~line 454)
+! !     nexlag: number of lagged excess liquid water slots in cs
+! !     owe:    observed total SWE (mm) = WE+LIQW+STORGE+sum(EXLAG)
+! !     osc:    observed areal extent of snow cover (0-1)
+! !     adc:    areal depletion curve, AESC at W/AI = 0, .1, ..., 1
+! !     si:     SNOW-17 SI parameter (mm)
+! !     aesc:   reported areal extent for the step, recomputed on update
+  implicit none
+  real, dimension(19), intent(inout) :: cs
+  integer, intent(in) :: nexlag
+  real, intent(in) :: owe, osc, si
+  real, dimension(11), intent(in) :: adc
+  real, intent(inout) :: aesc
+  real :: twe_tot, f, twe, oc, r, ai
+  integer :: n
+  logical :: updated
+
+  updated = .false.
+
+  ! ---- 1. SWE: rescale every water-holding state ---------------------
+  if (owe >= 0.0) then                      ! false for NaN too
+    updated = .true.
+    twe_tot = cs(1) + cs(3) + cs(9) + sum(cs(11:10+nexlag))
+    if (owe == 0.0) then                    ! obs: no snow -> same as ZERO19
+      cs = 0.0
+      aesc = 0.0
+      return                                ! SWE obs wins over cover obs
+    else if (twe_tot > 0.0) then
+      f = owe / twe_tot
+      cs(1) = cs(1) * f                     ! WE
+      cs(2) = cs(2) * f                     ! NEGHS (cold content ~ mass)
+      cs(3) = cs(3) * f                     ! LIQW
+      cs(9) = cs(9) * f                     ! STORGE
+      cs(11:10+nexlag) = cs(11:10+nexlag) * f   ! EXLAG
+      cs(11+nexlag) = cs(11+nexlag) * f     ! SNDPT (keeps density)
+    else                                    ! model bare, obs has snow
+      cs = 0.0
+      cs(1) = owe                           ! WE: all ice, no cold content
+      cs(5) = owe                           ! ACCMAX
+      cs(6) = owe                           ! SB
+      cs(7) = 1.0                           ! SBAESC
+      cs(8) = owe                           ! SBWS
+      cs(11+nexlag) = 0.1 * owe / 0.2       ! SNDPT [cm] at density 0.2
+    end if
+  end if
+
+  ! ---- 2. Areal extent: invert the depletion curve -------------------
+  if (osc >= 0.0) then
+    twe = cs(1) + cs(3)                     ! AESC19 uses WE+LIQW only
+    if (twe > 0.0) then                     ! cover without snow: can't honor
+      updated = .true.
+      oc = min(max(osc, adc(1)), 1.0)       ! model floor is adc(1) (0.05)
+
+      if (oc >= adc(11)) then               ! full cover
+        ! effective areal index, as in AESC19 (AEADJ overrides when > 0)
+        ai = min(cs(5), si)
+        if (cs(10) > 0.0) ai = cs(10)
+        ! only if model isn't already at 100% (TWE >= AI, or on the
+        ! new-snow segment above SBWS)
+        if (twe < ai .and. .not. (twe > cs(6) .and. twe >= cs(8))) then
+          cs(10) = twe                      ! AEADJ: AI = TWE -> AESC = 1
+          cs(6) = twe                       ! SB
+          cs(7) = 1.0                       ! SBAESC
+          cs(8) = twe                       ! SBWS
+        end if
+      else
+        ! largest n with adc(n) <= oc, so adc(n+1) > oc (segment not flat)
+        do n = 10, 1, -1
+          if (adc(n) <= oc) exit
+        end do
+        r = (real(n-1) + (oc - adc(n)) / (adc(n+1) - adc(n))) / 10.0
+        r = max(r, 1.0e-3)                  ! oc == adc(1): keep AI finite
+        cs(10) = twe / r                    ! AEADJ (new areal index)
+        cs(6) = twe                         ! SB:  put state on the curve
+        cs(7) = oc                          ! SBAESC
+        cs(8) = twe                         ! SBWS
+      end if
+    end if
+  end if
+
+  ! recompute the reported cover exactly as the model will see it
+  if (updated .and. (cs(1) + cs(3) > 0.0)) then
+    call aesc19(cs(1), cs(3), cs(5), cs(6), cs(7), cs(8), si, adc, cs(10), aesc)
+  end if
+end subroutine snow17_update

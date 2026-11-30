@@ -17,7 +17,18 @@ def main():
     ae_df_zone2 = pd.read_csv("/Users/elischwat/Development/snow_product_compare/ae_timeseries_NRKW1XZ2.csv")
     ae_data = np.array([ae_df_zone1['uofa'].values, ae_df_zone2['uofa'].values]).T
 
-    print(swe_data.max())
+    # The observations are daily values (they change at hour 0) repeated at
+    # every 6-hour step. NaN = "no update this step".
+    assim_hour = 0
+    no_update = swe_df_zone1['hour'].values != assim_hour
+    # SWE: update once per day, at hour 0
+    swe_data[no_update, :] = np.nan
+    # AESC: keep the daily (hour-0) values and linearly interpolate between
+    # them to fill the 6-hour steps, so AESC is updated at every step
+    ae_data[no_update, :] = np.nan
+    ae_data = pd.DataFrame(ae_data).interpolate(method='linear', limit_area='inside').to_numpy()
+
+    print(np.nanmax(swe_data))
     # 1. Access a the example data
     nwsrfs_sim = simulation.NwsrfsRun.load_example(
         lid, 
